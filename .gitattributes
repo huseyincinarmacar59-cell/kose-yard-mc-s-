@@ -1,0 +1,4 @@
+# Windows dosyaları olduğu gibi kalsın (BOM + CRLF bozulmasın)
+*.ps1 -text
+*.bat -text
+*.txt -text

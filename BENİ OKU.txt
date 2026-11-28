@@ -1,0 +1,10 @@
+﻿KÖŞE YARDIMCISI - KURULUM
+
+1) Bu klasörü eski AbiJarvis klasörünün ÜSTÜNE çıkar (ya da yeni bir yere).
+2) AbiJarvis.bat dosyasına çift tıkla.
+
+Bu son elle kurulum. Bundan sonra her açılışta GitHub'a bakıp kendini günceller.
+Sohbet geçmişi ve ayarlar %APPDATA%\AbiJarvis içinde durur, güncelleme onlara dokunmaz.
+Yeni sürüm açılmazsa kendiliğinden eski sürüme döner.
+
+Sağ tık menüsü: Sohbeti temizle / Windows açılınca başlat / Güncellemeleri kontrol et / Kapat

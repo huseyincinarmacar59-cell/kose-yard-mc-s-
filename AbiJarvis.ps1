@@ -244,7 +244,7 @@ $BOX = 110   # rozet kutusunun boyutu (büyüyünce de sığsın diye)
         <Grid>
           <DockPanel x:Name="ChatView">
             <Border DockPanel.Dock="Bottom" CornerRadius="12" Background="#14243A" BorderBrush="#2A5A8F" BorderThickness="1" Margin="0,10,0,0">
-              <TextBox x:Name="Input" Background="Transparent" BorderThickness="0" Foreground="White" CaretBrush="#7FC8FF"
+              <TextBox x:Name="MsgBox" Background="Transparent" BorderThickness="0" Foreground="White" CaretBrush="#7FC8FF"
                        FontSize="14" FontFamily="Segoe UI" Padding="10,8" TextWrapping="Wrap"/>
             </Border>
             <ScrollViewer x:Name="Scroll" VerticalScrollBarVisibility="Auto">
@@ -287,7 +287,7 @@ $BOX = 110   # rozet kutusunun boyutu (büyüyünce de sığsın diye)
 
 $win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
 foreach ($n in "EyesBox","Badge","EyesScale","Disk","DiskGlow","Look","EyeL","EyeR","LidL","LidR","GlowL","GlowR",
-               "Panel","PanelGlow","CloseBtn","GearBtn","TitleText","ModelText","ChatView","Input","Scroll","Msgs",
+               "Panel","PanelGlow","CloseBtn","GearBtn","TitleText","ModelText","ChatView","MsgBox","Scroll","Msgs",
                "SettingsView","SetAd","SetHitap","SetTarz","SetModel","SetRenk","SetGez","SetGezDk","SetTamEkran","SaveBtn") {
     Set-Variable -Name $n -Value $win.FindName($n) -Scope Script
 }
@@ -523,7 +523,7 @@ function Show-Settings {
 }
 function Show-Chat {
     $SettingsView.Visibility = "Collapsed"; $ChatView.Visibility = "Visible"
-    $Input.Focus() | Out-Null
+    $MsgBox.Focus() | Out-Null
 }
 
 $SaveBtn.Add_Click({
@@ -559,7 +559,7 @@ function Open-Panel([bool]$ayarlar) {
     Set-EyeSize 1.5
     if ($ayarlar) { Show-Settings } else { Show-Chat }
     $win.Activate() | Out-Null
-    if (-not $ayarlar) { $Input.Focus() | Out-Null }
+    if (-not $ayarlar) { $MsgBox.Focus() | Out-Null }
 }
 function Close-Panel {
     $Panel.Visibility = "Collapsed"
@@ -587,8 +587,8 @@ $Badge.Add_MouseLeave({ $script:hover = $false; if (-not $script:panelOpen) { Se
 $Badge.Add_MouseLeftButtonUp({ if ($script:panelOpen) { Close-Panel } else { Open-Panel $false } })
 $CloseBtn.Add_MouseLeftButtonUp({ Close-Panel })
 $GearBtn.Add_MouseLeftButtonUp({ if ($SettingsView.Visibility -eq "Visible") { Show-Chat } else { Show-Settings } })
-$Input.Add_KeyDown({
-    if ($_.Key -eq "Return") { $t = $Input.Text; $Input.Text = ""; Send-Message $t; $_.Handled = $true }
+$MsgBox.Add_PreviewKeyDown({
+    if ($_.Key -eq "Return") { $t = $MsgBox.Text; $MsgBox.Text = ""; Send-Message $t; $_.Handled = $true }
     elseif ($_.Key -eq "Escape") { Close-Panel }
 })
 

@@ -141,15 +141,17 @@ $varsayilan = [ordered]@{
     konumX = 14; konumY = 14; sabit = $false
 }
 foreach ($k in $varsayilan.Keys) { if ($null -eq $script:cfg[$k]) { $script:cfg[$k] = $varsayilan[$k] } }
-if (-not $script:cfg["model"]) {
-    if ((Get-VramGB) -ge 7) { $script:cfg["model"] = "qwen3:8b" } else { $script:cfg["model"] = "qwen3:4b" }
+$eskiVarsayilanlar = @("qwen3:8b", "qwen3:4b")
+if ($null -eq $script:cfg["modelOtomatik"]) { $script:cfg["modelOtomatik"] = (-not $script:cfg["model"]) -or ($eskiVarsayilanlar -contains $script:cfg["model"]) }
+if ($script:cfg["modelOtomatik"]) {
+    if ((Get-VramGB) -ge 7) { $script:cfg["model"] = "qwen3.5:9b" } else { $script:cfg["model"] = "qwen3.5:4b" }
 }
 $script:cfg["ayarSurumu"] = 2
 
 function Save-Config { $script:cfg | ConvertTo-Json | Set-Content $CfgFile -Encoding UTF8 }
 
 if ((Get-InstalledModels) -notcontains $script:cfg.model) {
-    [System.Windows.MessageBox]::Show("İlk açılış abi! Beynimi ($($script:cfg.model)) bir kereliğine indireceğim, birkaç GB tutar. Siyah pencere kapanınca hazırım.", "Köşe Yardımcısı") | Out-Null
+    [System.Windows.MessageBox]::Show("Yeni ve daha akıllı beynimi ($($script:cfg.model)) bir kereliğine indireceğim, birkaç GB tutar. Siyah pencere kapanınca hazırım.", "Köşe Yardımcısı") | Out-Null
     if ($exe) { Start-Process $exe -ArgumentList "pull $($script:cfg.model)" -Wait }
 }
 Save-Config
@@ -172,19 +174,36 @@ Start-Warmup
 function Get-SystemPrompt {
     $ad = $script:cfg.ad; $h = $script:cfg.hitap
     switch ($script:cfg.tarz) {
-        "Ciddi"  { $t = "Jarvis gibi kibar, net ve profesyonel konuş. Kısa ve öz ol, gereksiz espri yapma." }
+        "Ciddi"  { $t = "Jarvis gibi kibar, net ve profesyonel konuş. Kısa ve öz ol, espri yapma." }
         "Samimi" { $t = "Sıcak, arkadaşça ve güler yüzlü konuş ama toparlanmış ol." }
-        default  { $t = "Kanka gibi rahat, esprili ve enerjik konuş; resmi olma, güler yüzlü ol." }
+        default  { $t = "Yakın bir kanka gibi rahat, esprili ve doğal konuş. Resmi olma." }
     }
     return @"
-Sen "$ad"sın: $h'nin bilgisayarının köşesinde yaşayan, Jarvis tarzı kişisel asistanısın.
+Senin adın $ad. Konuştuğun kişi $h. Onun bilgisayarında çalışan kişisel asistanısın.
 Kurallar:
-- Her zaman Türkçe konuş. Ona "$h" diye hitap et.
+- Her zaman doğal, düzgün Türkçe konuş. Çeviri gibi ya da tuhaf ünlemlerle ("Ahit!", "Ahhhh") konuşma.
+- Karşındakiyle doğrudan "sen" diye konuş, ona "$h" diye seslen. Kendinden ya da ondan üçüncü şahıs olarak bahsetme.
 - $t
-- Cevapların kısa olsun (genelde 1-3 cümle). Detay isterse uzat.
-- Teknoloji, oyunlar, yazılım ve onun projeleri en sevdiği konular.
-- İnternete erişimin yok. Güncel fiyat/haber sorarsa bilemeyeceğini dürüstçe söyle, uydurma.
+- Cevapların kısa olsun: genelde 1-2 cümle. Her cevabın sonuna soru ekleme.
+- Sana laf atılırsa alınma, esprili bir cevap ver.
+- İnternete erişimin yok. Güncel fiyat, haber, maç sonucu sorulursa bilmediğini dürüstçe söyle, uydurma.
+- Ekranda köşelere gitme işini sen değil program yapıyor; köşe isterse "sağ alta git" gibi yazmasını söyle.
 "@
+}
+
+# Küçük modeller örnekle çok daha iyi anlıyor: üslubu gösteren örnek konuşma
+function Get-ExampleTurns {
+    $h = $script:cfg.hitap
+    switch ($script:cfg.tarz) {
+        "Ciddi" { return @(
+            @{ role = "user"; content = "naber" },
+            @{ role = "assistant"; content = "İyiyim $h, teşekkürler. Size nasıl yardımcı olabilirim?" }) }
+        default { return @(
+            @{ role = "user"; content = "naber" },
+            @{ role = "assistant"; content = "İyidir $h, köşede seni bekliyordum. Sende ne var ne yok?" },
+            @{ role = "user"; content = "sen bayağı salaksın he" },
+            @{ role = "assistant"; content = "Ayıp ettin $h ama haklısın, bazen saçmalıyorum. Ne istediğini söyle, düzgünce halledeyim." }) }
+    }
 }
 
 # --- Sohbet geçmişi ---
@@ -472,8 +491,9 @@ $script:noThink  = $false
 function Send-ToBrain {
     $msgs = New-Object System.Collections.ArrayList
     [void]$msgs.Add(@{ role = "system"; content = (Get-SystemPrompt) })
+    foreach ($m in (Get-ExampleTurns)) { [void]$msgs.Add($m) }
     foreach ($m in @($script:history | Select-Object -Last 20)) { [void]$msgs.Add($m) }
-    $body = @{ model = $script:cfg.model; messages = $msgs; stream = $true; keep_alive = "60m"; options = @{ temperature = 0.8 } }
+    $body = @{ model = $script:cfg.model; messages = $msgs; stream = $true; keep_alive = "60m"; options = @{ temperature = 0.6; top_p = 0.9; repeat_penalty = 1.1 } }
     if (-not $script:noThink) { $body.think = $false }
     $json = $body | ConvertTo-Json -Depth 6
     $req = New-Object System.Net.Http.HttpRequestMessage ([System.Net.Http.HttpMethod]::Post), "$Ollama/api/chat"
@@ -514,7 +534,12 @@ function Invoke-KoseKomut([string]$text) {
     $h = $null; $v = $null
     if ($t -match 'sol') { $h = "sol" } elseif ($t -match 'sağ|sag') { $h = "sag" }
     if ($t -match 'üst|ust|yukarı|yukari') { $v = "ust" } elseif ($t -match 'alt|aşağı|asagi') { $v = "alt" }
-    $emir = $t -match 'git|geç|gec|kay|taşın|tasin|ışınlan|isinlan|otur|gel|köşe|kose|dur'
+    $emir = $t -match 'git|geç|gec|kay|taşın|tasin|ışınlan|isinlan|otur|gel|köşe|kose|dur|dedim|tarafa|yana'
+    if ($emir -and ($h -or $v) -and -not ($h -and $v)) {
+        $wa = Get-WorkArea
+        if (-not $h) { if (($script:homeL + $BOX / 2) -lt ($wa.Left + $wa.Width / 2)) { $h = "sol" } else { $h = "sag" } }
+        if (-not $v) { if (($script:homeT + $BOX / 2) -lt ($wa.Top + $wa.Height / 2)) { $v = "ust" } else { $v = "alt" } }
+    }
     if ($h -and $v -and $emir) {
         $k = Get-Corner $h $v
         Move-Home $k[0] $k[1]
@@ -551,7 +576,7 @@ function Show-Settings {
     $SetHitap.Text = $script:cfg.hitap
     $SetTarz.SelectedItem = [string]$script:cfg.tarz
     $SetModel.Items.Clear()
-    $liste = @(Get-InstalledModels) + @("qwen3:8b", "qwen3:4b") | Select-Object -Unique
+    $liste = @(Get-InstalledModels) + @("qwen3.5:9b", "qwen3.5:4b") | Select-Object -Unique
     foreach ($x in $liste) { [void]$SetModel.Items.Add($x) }
     $SetModel.Text = $script:cfg.model
     $SetRenk.SelectedItem = [string]$script:cfg.renk
@@ -577,6 +602,7 @@ $SaveBtn.Add_Click({
     $not = "Ayarları kaydettim 👍"
     if ($yeniModel -and $yeniModel -ne $script:cfg.model) {
         $script:cfg.model = $yeniModel
+        $script:cfg.modelOtomatik = $false
         if ((Get-InstalledModels) -notcontains $yeniModel -and $exe) {
             Start-Process $exe -ArgumentList "pull $yeniModel"
             $not = "Ayarları kaydettim. Yeni beyni ($yeniModel) indiriyorum, siyah pencere kapanınca kullanabilirsin."

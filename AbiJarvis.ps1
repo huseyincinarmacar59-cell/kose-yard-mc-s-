@@ -415,27 +415,35 @@ function Move-Home([double]$x, [double]$y) {
     $mover.Start()
 }
 
-# Ekranın en boş yerini bul (kendini bir an gizleyip ekrana bakar)
+# Ekranın 4 köşesinden en boş olanını bul (kendini bir an gizleyip ekrana bakar)
 function Find-EmptySpot {
     $cols = 16; $rows = 9
     $sc = [AbiWin]::Bosluk($cols, $rows)
-    $ratio = [AbiWin]::SonW / [System.Windows.SystemParameters]::PrimaryScreenWidth
     $wa = Get-WorkArea
+    $ratio = [AbiWin]::SonW / [System.Windows.SystemParameters]::PrimaryScreenWidth
     $cwD = [AbiWin]::SonW / $cols / $ratio; $chD = [AbiWin]::SonH / $rows / $ratio
-    $curC = [math]::Floor(($script:homeL + $BOX / 2) / $cwD); $curR = [math]::Floor(($script:homeT + $BOX / 2) / $chD)
-    $cur = 1e9
-    $best = $null; $bestS = 1e9
-    for ($r = 0; $r -lt $rows; $r++) {
-        for ($c = 0; $c -lt $cols; $c++) {
-            $s = $sc[$r * $cols + $c]
-            if ($r -eq $curR -and $c -eq $curC) { $cur = $s }
-            $x = ($c + 0.5) * $cwD - $BOX / 2; $y = ($r + 0.5) * $chD - $BOX / 2
-            if ($x -lt $wa.Left -or $y -lt $wa.Top -or ($x + $BOX) -gt $wa.Right -or ($y + $BOX) -gt $wa.Bottom) { continue }
-            if ($s -lt $bestS) { $bestS = $s; $best = @($x, $y) }
-        }
+    $pad = 14
+    $koseler = @(
+        @{ x = $wa.Left + $pad;          y = $wa.Top + $pad },
+        @{ x = $wa.Right - $BOX - $pad;  y = $wa.Top + $pad },
+        @{ x = $wa.Left + $pad;          y = $wa.Bottom - $BOX - $pad },
+        @{ x = $wa.Right - $BOX - $pad;  y = $wa.Bottom - $BOX - $pad }
+    )
+    # Her köşenin puanı = rozetin oturacağı alandaki hücrelerin ortalama kalabalığı
+    foreach ($k in $koseler) {
+        $c0 = [math]::Max(0, [math]::Floor($k.x / $cwD)); $c1 = [math]::Min($cols - 1, [math]::Floor(($k.x + $BOX) / $cwD))
+        $r0 = [math]::Max(0, [math]::Floor($k.y / $chD)); $r1 = [math]::Min($rows - 1, [math]::Floor(($k.y + $BOX) / $chD))
+        $sum = 0; $n = 0
+        for ($r = $r0; $r -le $r1; $r++) { for ($c = $c0; $c -le $c1; $c++) { $sum += $sc[$r * $cols + $c]; $n++ } }
+        if ($n -gt 0) { $k.s = $sum / $n } else { $k.s = 1e9 }
+        $k.d = [math]::Abs($k.x - $script:homeL) + [math]::Abs($k.y - $script:homeT)
     }
-    # Zaten boş bir yerdeyse boşuna kımıldamasın
-    if ($best -and $bestS -lt $cur * 0.85) { Move-Home $best[0] $best[1] }
+    $simdiki = ($koseler | Sort-Object { $_.d } | Select-Object -First 1)
+    $best    = ($koseler | Sort-Object { $_.s } | Select-Object -First 1)
+    # Şu an köşede değilse en boş köşeye git; köşedeyse sadece belirgin şekilde daha boş bir köşe varsa geçsin
+    if ($simdiki.d -gt 5 -or $best.s -lt $simdiki.s * 0.85) {
+        if ([math]::Abs($best.x - $script:homeL) + [math]::Abs($best.y - $script:homeT) -gt 2) { Move-Home $best.x $best.y }
+    }
 }
 
 $script:capWait = 0

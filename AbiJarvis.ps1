@@ -531,6 +531,7 @@ function Get-Corner([string]$h, [string]$v) {
 function Invoke-KoseKomut([string]$text) {
     $t = $text.ToLower([Globalization.CultureInfo]::GetCultureInfo("tr-TR"))
     $hitap = $script:cfg.hitap
+    $t = $t -replace 'sa[gğ]\s?ol\w*', ''   # "sağol" teşekkürdür, komut değil
     $h = $null; $v = $null
     if ($t -match 'sol') { $h = "sol" } elseif ($t -match 'sağ|sag') { $h = "sag" }
     if ($t -match 'üst|ust|yukarı|yukari') { $v = "ust" } elseif ($t -match 'alt|aşağı|asagi') { $v = "alt" }

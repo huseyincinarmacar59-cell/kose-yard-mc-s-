@@ -138,7 +138,7 @@ if (Test-Path $CfgFile) {
 $varsayilan = [ordered]@{
     ad = "Köşe Yardımcısı"; hitap = "Hüseyin Abi"; tarz = "Kanka"
     renk = "Mavi"; gezinme = $true; gezinmeDk = 1; tamEkranGizle = $true
-    konumX = 14; konumY = 14
+    konumX = 14; konumY = 14; sabit = $false
 }
 foreach ($k in $varsayilan.Keys) { if ($null -eq $script:cfg[$k]) { $script:cfg[$k] = $varsayilan[$k] } }
 if (-not $script:cfg["model"]) {
@@ -403,7 +403,7 @@ $mover.Add_Tick({
     if ($t -lt 0.5) { $e = 2 * $t * $t } else { $e = 1 - [math]::Pow(-2 * $t + 2, 2) / 2 }
     $script:homeL = $m.fx + ($m.tx - $m.fx) * $e
     $script:homeT = $m.fy + ($m.ty - $m.fy) * $e
-    if (-not $script:panelOpen) { $win.Left = $script:homeL; $win.Top = $script:homeT }
+    if ($script:panelOpen) { Set-Layout } else { $win.Left = $script:homeL; $win.Top = $script:homeT }
     if ($t -ge 1.0) {
         $mover.Stop()
         $script:cfg.konumX = [math]::Round($script:homeL); $script:cfg.konumY = [math]::Round($script:homeT)
@@ -455,7 +455,7 @@ $capTimer.Add_Tick({
     $win.Opacity = 1
 })
 function Start-Wander {
-    if ($script:panelOpen -or $script:hover -or $win.Opacity -eq 0 -or -not $script:cfg.gezinme) { return }
+    if ($script:panelOpen -or $script:hover -or $win.Opacity -eq 0 -or -not $script:cfg.gezinme -or $script:cfg.sabit) { return }
     $win.Opacity = 0          # kendini görüntüye katmasın diye bir an kaybolur (göz kırpar gibi)
     $capTimer.Start()
 }
@@ -500,10 +500,41 @@ function Finish-Reply([string]$text, [bool]$kaydet) {
     $Scroll.ScrollToEnd()
 }
 
+function Get-Corner([string]$h, [string]$v) {
+    $wa = Get-WorkArea; $pad = 14
+    if ($h -eq "sol") { $x = $wa.Left + $pad } else { $x = $wa.Right - $BOX - $pad }
+    if ($v -eq "ust") { $y = $wa.Top + $pad }  else { $y = $wa.Bottom - $BOX - $pad }
+    return @($x, $y)
+}
+
+# "sağ alta git", "sol üst köşeye geç", "gez" gibi komutları yapay zekaya sormadan anında yapar
+function Invoke-KoseKomut([string]$text) {
+    $t = $text.ToLower([Globalization.CultureInfo]::GetCultureInfo("tr-TR"))
+    $hitap = $script:cfg.hitap
+    $h = $null; $v = $null
+    if ($t -match 'sol') { $h = "sol" } elseif ($t -match 'sağ|sag') { $h = "sag" }
+    if ($t -match 'üst|ust|yukarı|yukari') { $v = "ust" } elseif ($t -match 'alt|aşağı|asagi') { $v = "alt" }
+    $emir = $t -match 'git|geç|gec|kay|taşın|tasin|ışınlan|isinlan|otur|gel|köşe|kose|dur'
+    if ($h -and $v -and $emir) {
+        $k = Get-Corner $h $v
+        Move-Home $k[0] $k[1]
+        $script:cfg.sabit = $true; Save-Config
+        $ad = @{ sol = "sol"; sag = "sağ" }[$h] + " " + @{ ust = "üst"; alt = "alt" }[$v]
+        return "Tamam $hitap, $ad köşeye geçiyorum 👍 Sen söyleyene kadar burada kalırım; yine gezmemi istersen 'gez' demen yeter."
+    }
+    if ($t -match '\b(gez|gezebilirsin|serbest|dolaş|dolas|gezin)') {
+        $script:cfg.sabit = $false; $script:cfg.gezinme = $true; Save-Config
+        return "Tamam $hitap, yine köşeler arasında gezerim, en boş köşeyi kendim seçerim 😎"
+    }
+    return $null
+}
+
 function Send-Message([string]$text) {
     if ([string]::IsNullOrWhiteSpace($text) -or $script:busy) { return }
-    $script:busy = $true
     [void](Add-Bubble "user" $text)
+    $komut = Invoke-KoseKomut $text
+    if ($komut) { [void](Add-Bubble "bot" $komut); return }
+    $script:busy = $true
     [void]$script:history.Add(@{ role = "user"; content = $text })
     $script:waitText = Add-Bubble "bot" "..."
     Start-Thinking
@@ -560,7 +591,6 @@ $SaveBtn.Add_Click({
 
 # --- Panel aç/kapa ---
 function Open-Panel([bool]$ayarlar) {
-    if ($mover.IsEnabled) { $mover.Stop() }
     $script:panelOpen = $true
     $Panel.Visibility = "Visible"
     Set-Layout

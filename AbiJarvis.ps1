@@ -1,7 +1,7 @@
-﻿# ==========================================================
+﻿﻿# ==========================================================
 #  KÖŞE YARDIMCISI — Hüseyin Abi'nin köşedeki kankası
+#  Beyin: bilgisayardaki Ollama (hızlı, sunucu beklemez)
 #  NOT: Veri klasörü bilerek "AbiJarvis" kaldı, geçmiş kaybolmasın diye.
-#  Tamamen yerel: beyin = Ollama (127.0.0.1), internet yok.
 # ==========================================================
 
 # --- Tek kopya çalışsın ---
@@ -20,6 +20,7 @@ public class AbiWin {
     [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
     [DllImport("user32.dll")] static extern IntPtr GetDesktopWindow();
     [DllImport("user32.dll")] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+
     // Ön plandaki pencere tam ekran mı? (video, oyun vs.)
     public static bool TamEkranVar() {
         IntPtr h = GetForegroundWindow();
@@ -33,27 +34,50 @@ public class AbiWin {
         var s = System.Windows.Forms.Screen.FromHandle(h).Bounds;
         return r.L <= s.Left && r.T <= s.Top && r.R >= s.Right && r.B >= s.Bottom;
     }
+
+    // Ekranın görüntüsünü alıp her hücrenin ne kadar "kalabalık" olduğunu ölçer.
+    // Düşük puan = sakin/boş alan (ikon, yazı, pencere kenarı yok).
+    public static int SonW, SonH;
+    public static double[] Bosluk(int cols, int rows) {
+        var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+        SonW = b.Width; SonH = b.Height;
+        var res = new double[cols * rows];
+        using (var bmp = new System.Drawing.Bitmap(b.Width, b.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb)) {
+            using (var g = System.Drawing.Graphics.FromImage(bmp)) { g.CopyFromScreen(b.Left, b.Top, 0, 0, b.Size); }
+            var rect = new System.Drawing.Rectangle(0, 0, b.Width, b.Height);
+            var d = bmp.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            int stride = d.Stride;
+            var px = new byte[stride * b.Height];
+            Marshal.Copy(d.Scan0, px, 0, px.Length);
+            bmp.UnlockBits(d);
+            int cw = b.Width / cols, ch = b.Height / rows, st = 3;
+            for (int r = 0; r < rows; r++) {
+                for (int c = 0; c < cols; c++) {
+                    double sum = 0; int n = 0;
+                    for (int y = r * ch; y < (r + 1) * ch - st; y += st) {
+                        for (int x = c * cw; x < (c + 1) * cw - st; x += st) {
+                            double l0 = Lum(px, stride, x, y), l1 = Lum(px, stride, x + st, y), l2 = Lum(px, stride, x, y + st);
+                            sum += Math.Abs(l0 - l1) + Math.Abs(l0 - l2); n++;
+                        }
+                    }
+                    res[r * cols + c] = n > 0 ? sum / n : 1e9;
+                }
+            }
+        }
+        return res;
+    }
+    static double Lum(byte[] p, int s, int x, int y) { int i = y * s + x * 4; return 0.114 * p[i] + 0.587 * p[i + 1] + 0.299 * p[i + 2]; }
 }
 "@
 
 $ScriptDir = $PSScriptRoot
 
-# --- Ayarlar / dosyalar ---
-$Ollama    = "http://127.0.0.1:11434"
-$DataDir   = Join-Path $env:APPDATA "AbiJarvis"
-$CfgFile   = Join-Path $DataDir "ayarlar.json"
-$HistFile  = Join-Path $DataDir "gecmis.json"
+# --- Dosyalar ---
+$Ollama   = "http://127.0.0.1:11434"
+$DataDir  = Join-Path $env:APPDATA "AbiJarvis"
+$CfgFile  = Join-Path $DataDir "ayarlar.json"
+$HistFile = Join-Path $DataDir "gecmis.json"
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
-
-$SystemPrompt = @"
-Sen "Köşe Yardımcısı"sın: Hüseyin Abi'nin bilgisayarının köşesinde yaşayan, Jarvis tarzı ama çok samimi bir kankasın.
-Kurallar:
-- Her zaman Türkçe konuş. Ona "Hüseyin Abi" ya da kısaca "abi" diye hitap et.
-- Rahat, esprili, arkadaşça ve güler yüzlü ol; resmi konuşma.
-- Cevapların kısa olsun (genelde 1-3 cümle). Detay isterse uzat.
-- Teknoloji, oyunlar (CS, Nintendo Switch, PS5), yazılım ve kendi projeleri en sevdiği konular.
-- İnternete erişimin yok. Güncel fiyat/haber sorarsa bilemeyeceğini dürüstçe söyle, uydurma.
-"@
 
 $http = New-Object System.Net.Http.HttpClient
 $http.Timeout = [TimeSpan]::FromMinutes(5)
@@ -86,6 +110,10 @@ function Get-VramGB {
     return 0
 }
 
+function Get-InstalledModels {
+    try { return @(($http.GetStringAsync("$Ollama/api/tags").Result | ConvertFrom-Json).models | ForEach-Object { $_.name }) } catch { return @() }
+}
+
 # --- Ollama'yı ayağa kaldır ---
 $exe = Get-OllamaExe
 if (-not (Test-Ollama)) {
@@ -99,23 +127,32 @@ if (-not (Test-Ollama)) {
     }
 }
 
-# --- Model seçimi (ekran kartına göre) ---
-$cfg = $null
-if (Test-Path $CfgFile) { try { $cfg = Get-Content $CfgFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
-if ($cfg -and $cfg.model) {
-    $script:model = $cfg.model
-} else {
-    $vram = Get-VramGB
-    if ($vram -ge 7) { $script:model = "qwen3:8b" } else { $script:model = "qwen3:4b" }
+# --- Ayarlar (eski ayarlar korunur, eksikler eklenir) ---
+$script:cfg = @{}
+if (Test-Path $CfgFile) {
+    try {
+        $j = Get-Content $CfgFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $j.PSObject.Properties | ForEach-Object { $script:cfg[$_.Name] = $_.Value }
+    } catch {}
 }
+$varsayilan = [ordered]@{
+    ad = "Köşe Yardımcısı"; hitap = "Hüseyin Abi"; tarz = "Kanka"
+    renk = "Mavi"; gezinme = $true; gezinmeDk = 1; tamEkranGizle = $true
+    konumX = 14; konumY = 14
+}
+foreach ($k in $varsayilan.Keys) { if ($null -eq $script:cfg[$k]) { $script:cfg[$k] = $varsayilan[$k] } }
+if (-not $script:cfg["model"]) {
+    if ((Get-VramGB) -ge 7) { $script:cfg["model"] = "qwen3:8b" } else { $script:cfg["model"] = "qwen3:4b" }
+}
+$script:cfg["ayarSurumu"] = 2
 
-$kurulu = @()
-try { $kurulu = @(($http.GetStringAsync("$Ollama/api/tags").Result | ConvertFrom-Json).models | ForEach-Object { $_.name }) } catch {}
-if ($kurulu -notcontains $script:model) {
-    [System.Windows.MessageBox]::Show("İlk açılış abi! Beynimi ($($script:model)) bir kereliğine indireceğim, birkaç GB tutar. Siyah pencere kapanınca hazırım.", "Köşe Yardımcısı") | Out-Null
-    if ($exe) { Start-Process $exe -ArgumentList "pull $($script:model)" -Wait }
+function Save-Config { $script:cfg | ConvertTo-Json | Set-Content $CfgFile -Encoding UTF8 }
+
+if ((Get-InstalledModels) -notcontains $script:cfg.model) {
+    [System.Windows.MessageBox]::Show("İlk açılış abi! Beynimi ($($script:cfg.model)) bir kereliğine indireceğim, birkaç GB tutar. Siyah pencere kapanınca hazırım.", "Köşe Yardımcısı") | Out-Null
+    if ($exe) { Start-Process $exe -ArgumentList "pull $($script:cfg.model)" -Wait }
 }
-@{ model = $script:model } | ConvertTo-Json | Set-Content $CfgFile -Encoding UTF8
+Save-Config
 
 # --- Sürüm ---
 $Surum = "?"
@@ -123,10 +160,32 @@ $surumDosya = Join-Path $ScriptDir "surum.txt"
 if (Test-Path $surumDosya) { $Surum = (Get-Content $surumDosya -Raw).Trim() }
 
 # --- Modeli şimdiden belleğe yükle (ilk mesajda bekleme olmasın) ---
-try {
-    $isit = @{ model = $script:model; keep_alive = "60m" } | ConvertTo-Json
-    $null = $http.PostAsync("$Ollama/api/generate", (New-Object System.Net.Http.StringContent($isit, [Text.Encoding]::UTF8, "application/json")))
-} catch {}
+function Start-Warmup {
+    try {
+        $isit = @{ model = $script:cfg.model; keep_alive = "60m" } | ConvertTo-Json
+        $null = $http.PostAsync("$Ollama/api/generate", (New-Object System.Net.Http.StringContent($isit, [Text.Encoding]::UTF8, "application/json")))
+    } catch {}
+}
+Start-Warmup
+
+# --- Kişilik (ayarlardan üretilir) ---
+function Get-SystemPrompt {
+    $ad = $script:cfg.ad; $h = $script:cfg.hitap
+    switch ($script:cfg.tarz) {
+        "Ciddi"  { $t = "Jarvis gibi kibar, net ve profesyonel konuş. Kısa ve öz ol, gereksiz espri yapma." }
+        "Samimi" { $t = "Sıcak, arkadaşça ve güler yüzlü konuş ama toparlanmış ol." }
+        default  { $t = "Kanka gibi rahat, esprili ve enerjik konuş; resmi olma, güler yüzlü ol." }
+    }
+    return @"
+Sen "$ad"sın: $h'nin bilgisayarının köşesinde yaşayan, Jarvis tarzı kişisel asistanısın.
+Kurallar:
+- Her zaman Türkçe konuş. Ona "$h" diye hitap et.
+- $t
+- Cevapların kısa olsun (genelde 1-3 cümle). Detay isterse uzat.
+- Teknoloji, oyunlar, yazılım ve onun projeleri en sevdiği konular.
+- İnternete erişimin yok. Güncel fiyat/haber sorarsa bilemeyeceğini dürüstçe söyle, uydurma.
+"@
+}
 
 # --- Sohbet geçmişi ---
 $script:history = New-Object System.Collections.ArrayList
@@ -142,76 +201,84 @@ function Save-History {
 }
 
 # --- Arayüz ---
+$BOX = 110   # rozet kutusunun boyutu (büyüyünce de sığsın diye)
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Köşe Yardımcısı" Width="440" Height="610" Left="0" Top="0"
+        Title="Köşe Yardımcısı" Width="$BOX" Height="$BOX"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ShowActivated="False" ResizeMode="NoResize">
   <Canvas>
-    <Grid x:Name="EyesBox" Canvas.Left="14" Canvas.Top="14" Width="150" Height="76" Cursor="Hand">
-      <Grid.RenderTransform><ScaleTransform x:Name="EyesScale" ScaleX="1" ScaleY="1"/></Grid.RenderTransform>
-      <Border Background="#01000000" CornerRadius="38"/>
-      <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
-        <Grid x:Name="EyeL" Width="64" Height="64" Margin="5,0" RenderTransformOrigin="0.5,0.5">
-          <Grid.RenderTransform><ScaleTransform x:Name="LidL" ScaleX="1" ScaleY="1"/></Grid.RenderTransform>
-          <Ellipse x:Name="GlowL" Fill="#3399FF">
-            <Ellipse.Effect><DropShadowEffect Color="#1E90FF" BlurRadius="30" ShadowDepth="0" Opacity="0.9"/></Ellipse.Effect>
+    <Grid x:Name="EyesBox" Width="$BOX" Height="$BOX">
+      <Grid x:Name="Badge" Width="58" Height="58" RenderTransformOrigin="0.5,0.5" Cursor="Hand">
+        <Grid.RenderTransform><ScaleTransform x:Name="EyesScale" ScaleX="1" ScaleY="1"/></Grid.RenderTransform>
+        <Ellipse x:Name="Disk" Fill="#0A0B10" StrokeThickness="1.5">
+          <Ellipse.Effect><DropShadowEffect x:Name="DiskGlow" BlurRadius="16" ShadowDepth="0" Opacity="0.75"/></Ellipse.Effect>
+        </Ellipse>
+        <Canvas Width="58" Height="58">
+          <Canvas.RenderTransform><TranslateTransform x:Name="Look"/></Canvas.RenderTransform>
+          <Ellipse x:Name="EyeL" Canvas.Left="17" Canvas.Top="21" Width="9" Height="16" RenderTransformOrigin="0.5,0.5">
+            <Ellipse.RenderTransform><ScaleTransform x:Name="LidL" ScaleX="1" ScaleY="1"/></Ellipse.RenderTransform>
+            <Ellipse.Effect><DropShadowEffect x:Name="GlowL" BlurRadius="10" ShadowDepth="0" Opacity="0.9"/></Ellipse.Effect>
           </Ellipse>
-          <Ellipse Margin="5">
-            <Ellipse.Fill>
-              <RadialGradientBrush>
-                <GradientStop Color="#BFE6FF" Offset="0"/>
-                <GradientStop Color="#2E8BFF" Offset="0.6"/>
-                <GradientStop Color="#0B3D91" Offset="1"/>
-              </RadialGradientBrush>
-            </Ellipse.Fill>
+          <Ellipse x:Name="EyeR" Canvas.Left="32" Canvas.Top="21" Width="9" Height="16" RenderTransformOrigin="0.5,0.5">
+            <Ellipse.RenderTransform><ScaleTransform x:Name="LidR" ScaleX="1" ScaleY="1"/></Ellipse.RenderTransform>
+            <Ellipse.Effect><DropShadowEffect x:Name="GlowR" BlurRadius="10" ShadowDepth="0" Opacity="0.9"/></Ellipse.Effect>
           </Ellipse>
-          <Ellipse Width="24" Height="24" Fill="#06142E">
-            <Ellipse.RenderTransform><TranslateTransform x:Name="PupilL"/></Ellipse.RenderTransform>
-          </Ellipse>
-          <Ellipse Width="9" Height="9" Fill="White" Opacity="0.85" Margin="0,0,14,18"/>
-        </Grid>
-        <Grid x:Name="EyeR" Width="64" Height="64" Margin="5,0" RenderTransformOrigin="0.5,0.5">
-          <Grid.RenderTransform><ScaleTransform x:Name="LidR" ScaleX="1" ScaleY="1"/></Grid.RenderTransform>
-          <Ellipse x:Name="GlowR" Fill="#3399FF">
-            <Ellipse.Effect><DropShadowEffect Color="#1E90FF" BlurRadius="30" ShadowDepth="0" Opacity="0.9"/></Ellipse.Effect>
-          </Ellipse>
-          <Ellipse Margin="5">
-            <Ellipse.Fill>
-              <RadialGradientBrush>
-                <GradientStop Color="#BFE6FF" Offset="0"/>
-                <GradientStop Color="#2E8BFF" Offset="0.6"/>
-                <GradientStop Color="#0B3D91" Offset="1"/>
-              </RadialGradientBrush>
-            </Ellipse.Fill>
-          </Ellipse>
-          <Ellipse Width="24" Height="24" Fill="#06142E">
-            <Ellipse.RenderTransform><TranslateTransform x:Name="PupilR"/></Ellipse.RenderTransform>
-          </Ellipse>
-          <Ellipse Width="9" Height="9" Fill="White" Opacity="0.85" Margin="0,0,14,18"/>
-        </Grid>
-      </StackPanel>
+        </Canvas>
+      </Grid>
     </Grid>
 
-    <Border x:Name="Chat" Canvas.Left="14" Canvas.Top="140" Width="410" Height="450" CornerRadius="18"
-            Background="#EE07111F" BorderBrush="#3FA9FF" BorderThickness="1.5" Visibility="Collapsed">
-      <Border.Effect><DropShadowEffect Color="#1E90FF" BlurRadius="25" ShadowDepth="0" Opacity="0.6"/></Border.Effect>
+    <Border x:Name="Panel" Width="380" Height="450" CornerRadius="18" Background="#F007111F"
+            BorderThickness="1.5" Visibility="Collapsed">
+      <Border.Effect><DropShadowEffect x:Name="PanelGlow" BlurRadius="25" ShadowDepth="0" Opacity="0.6"/></Border.Effect>
       <DockPanel Margin="14">
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
-          <TextBlock x:Name="CloseBtn" Text="✕" DockPanel.Dock="Right" Foreground="#7FBFFF" FontSize="16" Cursor="Hand"/>
+          <TextBlock x:Name="CloseBtn" Text="✕" DockPanel.Dock="Right" Foreground="#7FBFFF" FontSize="16" Cursor="Hand" Margin="10,0,0,0"/>
+          <TextBlock x:Name="GearBtn" Text="⚙" DockPanel.Dock="Right" Foreground="#7FBFFF" FontSize="17" Cursor="Hand" ToolTip="Ayarlar"/>
           <StackPanel>
-            <TextBlock Text="KÖŞE YARDIMCISI" Foreground="#9FD4FF" FontSize="16" FontWeight="Bold" FontFamily="Segoe UI"/>
+            <TextBlock x:Name="TitleText" Foreground="#9FD4FF" FontSize="16" FontWeight="Bold" FontFamily="Segoe UI"/>
             <TextBlock x:Name="ModelText" Foreground="#5A8DBF" FontSize="11" FontFamily="Segoe UI"/>
           </StackPanel>
         </DockPanel>
-        <Border DockPanel.Dock="Bottom" CornerRadius="12" Background="#14243A" BorderBrush="#2A5A8F" BorderThickness="1" Margin="0,10,0,0">
-          <TextBox x:Name="Input" Background="Transparent" BorderThickness="0" Foreground="White" CaretBrush="#7FC8FF"
-                   FontSize="14" FontFamily="Segoe UI" Padding="10,8" TextWrapping="Wrap"/>
-        </Border>
-        <ScrollViewer x:Name="Scroll" VerticalScrollBarVisibility="Auto">
-          <StackPanel x:Name="Msgs"/>
-        </ScrollViewer>
+        <Grid>
+          <DockPanel x:Name="ChatView">
+            <Border DockPanel.Dock="Bottom" CornerRadius="12" Background="#14243A" BorderBrush="#2A5A8F" BorderThickness="1" Margin="0,10,0,0">
+              <TextBox x:Name="Input" Background="Transparent" BorderThickness="0" Foreground="White" CaretBrush="#7FC8FF"
+                       FontSize="14" FontFamily="Segoe UI" Padding="10,8" TextWrapping="Wrap"/>
+            </Border>
+            <ScrollViewer x:Name="Scroll" VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="Msgs"/>
+            </ScrollViewer>
+          </DockPanel>
+
+          <ScrollViewer x:Name="SettingsView" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+              <StackPanel.Resources>
+                <Style TargetType="TextBlock"><Setter Property="Foreground" Value="#9FC9EE"/><Setter Property="FontSize" Value="12"/><Setter Property="Margin" Value="0,8,0,3"/><Setter Property="FontFamily" Value="Segoe UI"/></Style>
+                <Style TargetType="TextBox"><Setter Property="Background" Value="#14243A"/><Setter Property="Foreground" Value="White"/><Setter Property="BorderBrush" Value="#2A5A8F"/><Setter Property="Padding" Value="6,4"/><Setter Property="FontSize" Value="13"/></Style>
+                <Style TargetType="CheckBox"><Setter Property="Foreground" Value="#CFE8FF"/><Setter Property="Margin" Value="0,10,0,0"/><Setter Property="FontSize" Value="13"/></Style>
+                <Style TargetType="ComboBox"><Setter Property="FontSize" Value="13"/></Style>
+              </StackPanel.Resources>
+              <TextBlock Text="Asistanın adı"/>
+              <TextBox x:Name="SetAd"/>
+              <TextBlock Text="Sana nasıl hitap etsin"/>
+              <TextBox x:Name="SetHitap"/>
+              <TextBlock Text="Konuşma tarzı"/>
+              <ComboBox x:Name="SetTarz"/>
+              <TextBlock Text="Beyin (model)"/>
+              <ComboBox x:Name="SetModel" IsEditable="True"/>
+              <TextBlock Text="Göz rengi"/>
+              <ComboBox x:Name="SetRenk"/>
+              <CheckBox x:Name="SetGez" Content="Ekranın en boş yerine gezsin"/>
+              <TextBlock Text="Kaç dakikada bir yer değiştirsin"/>
+              <ComboBox x:Name="SetGezDk"/>
+              <CheckBox x:Name="SetTamEkran" Content="Tam ekran video/oyunda gizlensin"/>
+              <Button x:Name="SaveBtn" Content="Kaydet" Margin="0,16,0,4" Padding="0,8" FontSize="14" FontWeight="Bold"
+                      Background="#1F4E8C" Foreground="White" BorderBrush="#3FA9FF" Cursor="Hand"/>
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
       </DockPanel>
     </Border>
   </Canvas>
@@ -219,13 +286,29 @@ function Save-History {
 "@
 
 $win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
-foreach ($n in "EyesBox","EyesScale","EyeL","EyeR","LidL","LidR","GlowL","GlowR","PupilL","PupilR","Chat","CloseBtn","ModelText","Input","Scroll","Msgs") {
+foreach ($n in "EyesBox","Badge","EyesScale","Disk","DiskGlow","Look","EyeL","EyeR","LidL","LidR","GlowL","GlowR",
+               "Panel","PanelGlow","CloseBtn","GearBtn","TitleText","ModelText","ChatView","Input","Scroll","Msgs",
+               "SettingsView","SetAd","SetHitap","SetTarz","SetModel","SetRenk","SetGez","SetGezDk","SetTamEkran","SaveBtn") {
     Set-Variable -Name $n -Value $win.FindName($n) -Scope Script
 }
-$ModelText.Text = "v$Surum · beyin: $($script:model) · bilgisayarında çalışıyor"
 
 # --- Yardımcılar ---
 function Get-Brush($hex) { (New-Object System.Windows.Media.BrushConverter).ConvertFromString($hex) }
+
+$Renkler = [ordered]@{ "Mavi" = "#3FB6FF"; "Turuncu" = "#FF9A2E"; "Yeşil" = "#3DFF9A"; "Mor" = "#B57BFF"; "Kırmızı" = "#FF4D5E" }
+
+function Set-Theme {
+    $hex = $Renkler[[string]$script:cfg.renk]; if (-not $hex) { $hex = $Renkler["Mavi"] }
+    $c = [System.Windows.Media.ColorConverter]::ConvertFromString($hex)
+    $EyeL.Fill = Get-Brush $hex; $EyeR.Fill = Get-Brush $hex
+    $GlowL.Color = $c; $GlowR.Color = $c; $DiskGlow.Color = $c; $PanelGlow.Color = $c
+    $Disk.Stroke = Get-Brush $hex; $Panel.BorderBrush = Get-Brush $hex
+}
+
+function Update-Header {
+    $TitleText.Text = ([string]$script:cfg.ad).ToUpper([Globalization.CultureInfo]::GetCultureInfo("tr-TR"))
+    $ModelText.Text = "v$Surum · beyin: $($script:cfg.model) · bilgisayarında çalışıyor"
+}
 
 function Start-Anim($target, $prop, [double]$to, [int]$ms) {
     $a = New-Object System.Windows.Media.Animation.DoubleAnimation
@@ -236,8 +319,8 @@ function Start-Anim($target, $prop, [double]$to, [int]$ms) {
 }
 
 function Set-EyeSize([double]$s) {
-    Start-Anim $EyesScale ([System.Windows.Media.ScaleTransform]::ScaleXProperty) $s 220
-    Start-Anim $EyesScale ([System.Windows.Media.ScaleTransform]::ScaleYProperty) $s 220
+    Start-Anim $EyesScale ([System.Windows.Media.ScaleTransform]::ScaleXProperty) $s 200
+    Start-Anim $EyesScale ([System.Windows.Media.ScaleTransform]::ScaleYProperty) $s 200
 }
 
 function Add-Bubble([string]$who, [string]$text) {
@@ -245,7 +328,7 @@ function Add-Bubble([string]$who, [string]$text) {
     $b.CornerRadius = New-Object System.Windows.CornerRadius 12
     $b.Padding = New-Object System.Windows.Thickness 10,7,10,7
     $b.Margin  = New-Object System.Windows.Thickness 0,4,0,4
-    $b.MaxWidth = 310
+    $b.MaxWidth = 290
     $t = New-Object System.Windows.Controls.TextBlock
     $t.Text = $text
     $t.TextWrapping = "Wrap"
@@ -263,32 +346,126 @@ function Add-Bubble([string]$who, [string]$text) {
 }
 
 function Start-Thinking {
-    foreach ($g in @($GlowL, $GlowR)) {
-        $a = New-Object System.Windows.Media.Animation.DoubleAnimation -ArgumentList 1.0, 0.3, (New-Object System.Windows.Duration ([TimeSpan]::FromMilliseconds(550)))
+    foreach ($e in @($EyeL, $EyeR)) {
+        $a = New-Object System.Windows.Media.Animation.DoubleAnimation -ArgumentList 1.0, 0.3, (New-Object System.Windows.Duration ([TimeSpan]::FromMilliseconds(500)))
         $a.AutoReverse = $true
         $a.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
-        $g.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $a)
+        $e.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $a)
     }
 }
 function Stop-Thinking {
-    foreach ($g in @($GlowL, $GlowR)) { $g.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null) }
+    foreach ($e in @($EyeL, $EyeR)) { $e.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null) }
+}
+
+# --- Konum / panel yerleşimi ---
+# homeL/homeT: rozet kutusunun ekrandaki sol-üst köşesi (WPF birimi)
+$script:homeL = [double]$script:cfg.konumX
+$script:homeT = [double]$script:cfg.konumY
+$script:panelOpen = $false
+$script:hover = $false
+
+function Get-WorkArea { return [System.Windows.SystemParameters]::WorkArea }
+
+function Limit-Home {
+    $wa = Get-WorkArea
+    $script:homeL = [math]::Max($wa.Left, [math]::Min($script:homeL, $wa.Right - $BOX))
+    $script:homeT = [math]::Max($wa.Top,  [math]::Min($script:homeT, $wa.Bottom - $BOX))
+}
+
+function Set-Layout {
+    if (-not $script:panelOpen) {
+        $win.Left = $script:homeL; $win.Top = $script:homeT
+        $win.Width = $BOX; $win.Height = $BOX
+        [System.Windows.Controls.Canvas]::SetLeft($EyesBox, 0); [System.Windows.Controls.Canvas]::SetTop($EyesBox, 0)
+        return
+    }
+    # Panel, rozetin ekranda boş tarafına açılır
+    $wa = Get-WorkArea
+    $pw = 380; $ph = 450
+    $cx = $script:homeL + $BOX / 2; $cy = $script:homeT + $BOX / 2
+    if ($cx -lt ($wa.Left + $wa.Width / 2)) { $px = $script:homeL + $BOX } else { $px = $script:homeL - $pw }
+    $py = [math]::Max($wa.Top, [math]::Min($cy - $ph / 2, $wa.Bottom - $ph))
+    $x0 = [math]::Min($script:homeL, $px); $y0 = [math]::Min($script:homeT, $py)
+    $x1 = [math]::Max($script:homeL + $BOX, $px + $pw); $y1 = [math]::Max($script:homeT + $BOX, $py + $ph)
+    $win.Left = $x0; $win.Top = $y0; $win.Width = $x1 - $x0; $win.Height = $y1 - $y0
+    [System.Windows.Controls.Canvas]::SetLeft($EyesBox, $script:homeL - $x0); [System.Windows.Controls.Canvas]::SetTop($EyesBox, $script:homeT - $y0)
+    [System.Windows.Controls.Canvas]::SetLeft($Panel, $px - $x0);             [System.Windows.Controls.Canvas]::SetTop($Panel, $py - $y0)
+}
+
+# Yumuşak kayma
+$script:mv = $null
+$mover = New-Object System.Windows.Threading.DispatcherTimer
+$mover.Interval = [TimeSpan]::FromMilliseconds(15)
+$mover.Add_Tick({
+    $m = $script:mv
+    $m.step = $m.step + 1
+    $t = [math]::Min(1.0, $m.step / 45.0)
+    if ($t -lt 0.5) { $e = 2 * $t * $t } else { $e = 1 - [math]::Pow(-2 * $t + 2, 2) / 2 }
+    $script:homeL = $m.fx + ($m.tx - $m.fx) * $e
+    $script:homeT = $m.fy + ($m.ty - $m.fy) * $e
+    if (-not $script:panelOpen) { $win.Left = $script:homeL; $win.Top = $script:homeT }
+    if ($t -ge 1.0) {
+        $mover.Stop()
+        $script:cfg.konumX = [math]::Round($script:homeL); $script:cfg.konumY = [math]::Round($script:homeT)
+        Save-Config
+    }
+})
+function Move-Home([double]$x, [double]$y) {
+    $script:mv = @{ fx = $script:homeL; fy = $script:homeT; tx = $x; ty = $y; step = 0 }
+    $mover.Start()
+}
+
+# Ekranın en boş yerini bul (kendini bir an gizleyip ekrana bakar)
+function Find-EmptySpot {
+    $cols = 16; $rows = 9
+    $sc = [AbiWin]::Bosluk($cols, $rows)
+    $ratio = [AbiWin]::SonW / [System.Windows.SystemParameters]::PrimaryScreenWidth
+    $wa = Get-WorkArea
+    $cwD = [AbiWin]::SonW / $cols / $ratio; $chD = [AbiWin]::SonH / $rows / $ratio
+    $curC = [math]::Floor(($script:homeL + $BOX / 2) / $cwD); $curR = [math]::Floor(($script:homeT + $BOX / 2) / $chD)
+    $cur = 1e9
+    $best = $null; $bestS = 1e9
+    for ($r = 0; $r -lt $rows; $r++) {
+        for ($c = 0; $c -lt $cols; $c++) {
+            $s = $sc[$r * $cols + $c]
+            if ($r -eq $curR -and $c -eq $curC) { $cur = $s }
+            $x = ($c + 0.5) * $cwD - $BOX / 2; $y = ($r + 0.5) * $chD - $BOX / 2
+            if ($x -lt $wa.Left -or $y -lt $wa.Top -or ($x + $BOX) -gt $wa.Right -or ($y + $BOX) -gt $wa.Bottom) { continue }
+            if ($s -lt $bestS) { $bestS = $s; $best = @($x, $y) }
+        }
+    }
+    # Zaten boş bir yerdeyse boşuna kımıldamasın
+    if ($best -and $bestS -lt $cur * 0.85) { Move-Home $best[0] $best[1] }
+}
+
+$script:capWait = 0
+$capTimer = New-Object System.Windows.Threading.DispatcherTimer
+$capTimer.Interval = [TimeSpan]::FromMilliseconds(140)
+$capTimer.Add_Tick({
+    $capTimer.Stop()
+    try { Find-EmptySpot } catch {}
+    $win.Opacity = 1
+})
+function Start-Wander {
+    if ($script:panelOpen -or $script:hover -or $win.Opacity -eq 0 -or -not $script:cfg.gezinme) { return }
+    $win.Opacity = 0          # kendini görüntüye katmasın diye bir an kaybolur (göz kırpar gibi)
+    $capTimer.Start()
 }
 
 # --- Sohbet (cevap kelime kelime akar) ---
-$script:respTask = $null   # sunucu cevap başlığı bekleniyor
-$script:reader   = $null   # akış okuyucu
-$script:lineTask = $null   # sıradaki satır
-$script:acc      = ""      # biriken cevap
+$script:respTask = $null
+$script:reader   = $null
+$script:lineTask = $null
+$script:acc      = ""
 $script:busy     = $false
 $script:waitText = $null
 $script:noThink  = $false
-$script:chatOpen = $false
 
 function Send-ToBrain {
     $msgs = New-Object System.Collections.ArrayList
-    [void]$msgs.Add(@{ role = "system"; content = $SystemPrompt })
+    [void]$msgs.Add(@{ role = "system"; content = (Get-SystemPrompt) })
     foreach ($m in @($script:history | Select-Object -Last 20)) { [void]$msgs.Add($m) }
-    $body = @{ model = $script:model; messages = $msgs; stream = $true; keep_alive = "60m"; options = @{ temperature = 0.8 } }
+    $body = @{ model = $script:cfg.model; messages = $msgs; stream = $true; keep_alive = "60m"; options = @{ temperature = 0.8 } }
     if (-not $script:noThink) { $body.think = $false }
     $json = $body | ConvertTo-Json -Depth 6
     $req = New-Object System.Net.Http.HttpRequestMessage ([System.Net.Http.HttpMethod]::Post), "$Ollama/api/chat"
@@ -309,7 +486,7 @@ function Finish-Reply([string]$text, [bool]$kaydet) {
     $script:reader = $null; $script:lineTask = $null; $script:respTask = $null
     $script:busy = $false
     Stop-Thinking
-    if ([string]::IsNullOrWhiteSpace($text)) { $text = "Bir şey diyemedim abi, bir daha sorar mısın?"; $kaydet = $false }
+    if ([string]::IsNullOrWhiteSpace($text)) { $text = "Bir şey diyemedim, bir daha sorar mısın?"; $kaydet = $false }
     if ($script:waitText) { $script:waitText.Text = $text }
     if ($kaydet) { [void]$script:history.Add(@{ role = "assistant"; content = $text }); Save-History }
     $Scroll.ScrollToEnd()
@@ -325,46 +502,110 @@ function Send-Message([string]$text) {
     Send-ToBrain
 }
 
-function Open-Chat {
-    $Chat.Visibility = "Visible"
-    $script:chatOpen = $true
-    Set-EyeSize 1.6
-    $win.Activate() | Out-Null
+# --- Ayarlar paneli ---
+foreach ($x in "Kanka","Samimi","Ciddi") { [void]$SetTarz.Items.Add($x) }
+foreach ($x in $Renkler.Keys) { [void]$SetRenk.Items.Add($x) }
+foreach ($x in 1,2,5,10,30) { [void]$SetGezDk.Items.Add("$x dk") }
+
+function Show-Settings {
+    $SetAd.Text = $script:cfg.ad
+    $SetHitap.Text = $script:cfg.hitap
+    $SetTarz.SelectedItem = [string]$script:cfg.tarz
+    $SetModel.Items.Clear()
+    $liste = @(Get-InstalledModels) + @("qwen3:8b", "qwen3:4b") | Select-Object -Unique
+    foreach ($x in $liste) { [void]$SetModel.Items.Add($x) }
+    $SetModel.Text = $script:cfg.model
+    $SetRenk.SelectedItem = [string]$script:cfg.renk
+    $SetGez.IsChecked = [bool]$script:cfg.gezinme
+    $SetGezDk.SelectedItem = "$($script:cfg.gezinmeDk) dk"
+    $SetTamEkran.IsChecked = [bool]$script:cfg.tamEkranGizle
+    $ChatView.Visibility = "Collapsed"; $SettingsView.Visibility = "Visible"
+}
+function Show-Chat {
+    $SettingsView.Visibility = "Collapsed"; $ChatView.Visibility = "Visible"
     $Input.Focus() | Out-Null
 }
-function Close-Chat {
-    $Chat.Visibility = "Collapsed"
-    $script:chatOpen = $false
+
+$SaveBtn.Add_Click({
+    if ($SetAd.Text.Trim())    { $script:cfg.ad = $SetAd.Text.Trim() }
+    if ($SetHitap.Text.Trim()) { $script:cfg.hitap = $SetHitap.Text.Trim() }
+    if ($SetTarz.SelectedItem) { $script:cfg.tarz = [string]$SetTarz.SelectedItem }
+    if ($SetRenk.SelectedItem) { $script:cfg.renk = [string]$SetRenk.SelectedItem }
+    $script:cfg.gezinme = [bool]$SetGez.IsChecked
+    $script:cfg.tamEkranGizle = [bool]$SetTamEkran.IsChecked
+    if ($SetGezDk.SelectedItem) { $script:cfg.gezinmeDk = [int](([string]$SetGezDk.SelectedItem) -replace '\D', '') }
+    $yeniModel = $SetModel.Text.Trim()
+    $not = "Ayarları kaydettim 👍"
+    if ($yeniModel -and $yeniModel -ne $script:cfg.model) {
+        $script:cfg.model = $yeniModel
+        if ((Get-InstalledModels) -notcontains $yeniModel -and $exe) {
+            Start-Process $exe -ArgumentList "pull $yeniModel"
+            $not = "Ayarları kaydettim. Yeni beyni ($yeniModel) indiriyorum, siyah pencere kapanınca kullanabilirsin."
+        } else { Start-Warmup }
+    }
+    Save-Config
+    Set-Theme; Update-Header
+    $wander.Interval = [TimeSpan]::FromMinutes([math]::Max(1, [int]$script:cfg.gezinmeDk))
+    Show-Chat
+    [void](Add-Bubble "bot" $not)
+})
+
+# --- Panel aç/kapa ---
+function Open-Panel([bool]$ayarlar) {
+    if ($mover.IsEnabled) { $mover.Stop() }
+    $script:panelOpen = $true
+    $Panel.Visibility = "Visible"
+    Set-Layout
+    Set-EyeSize 1.5
+    if ($ayarlar) { Show-Settings } else { Show-Chat }
+    $win.Activate() | Out-Null
+    if (-not $ayarlar) { $Input.Focus() | Out-Null }
+}
+function Close-Panel {
+    $Panel.Visibility = "Collapsed"
+    $script:panelOpen = $false
+    Set-Layout
     Set-EyeSize 1.0
 }
 
-# Eski sohbetten son birkaç mesajı göster
+# --- Başlangıç ---
+Limit-Home
+Set-Layout
+Set-Theme
+Update-Header
+
 $sonlar = @($script:history | Select-Object -Last 8)
 if ($sonlar.Count -eq 0) {
-    [void](Add-Bubble "bot" "Selam Hüseyin Abi! Köşedeyim, gözüm üstünde 👀 Ne var ne yok?")
+    [void](Add-Bubble "bot" "Selam $($script:cfg.hitap)! Köşedeyim, gözüm üstünde 👀 Ne var ne yok?")
 } else {
     foreach ($m in $sonlar) { [void](Add-Bubble $m.role $m.content) }
 }
 
 # --- Olaylar ---
-$EyesBox.Add_MouseEnter({ Set-EyeSize 1.6 })
-$EyesBox.Add_MouseLeave({ if (-not $script:chatOpen) { Set-EyeSize 1.0 } })
-$EyesBox.Add_MouseLeftButtonUp({ if ($script:chatOpen) { Close-Chat } else { Open-Chat } })
-$CloseBtn.Add_MouseLeftButtonUp({ Close-Chat })
+$Badge.Add_MouseEnter({ $script:hover = $true; Set-EyeSize 1.5 })
+$Badge.Add_MouseLeave({ $script:hover = $false; if (-not $script:panelOpen) { Set-EyeSize 1.0 } })
+$Badge.Add_MouseLeftButtonUp({ if ($script:panelOpen) { Close-Panel } else { Open-Panel $false } })
+$CloseBtn.Add_MouseLeftButtonUp({ Close-Panel })
+$GearBtn.Add_MouseLeftButtonUp({ if ($SettingsView.Visibility -eq "Visible") { Show-Chat } else { Show-Settings } })
 $Input.Add_KeyDown({
     if ($_.Key -eq "Return") { $t = $Input.Text; $Input.Text = ""; Send-Message $t; $_.Handled = $true }
-    elseif ($_.Key -eq "Escape") { Close-Chat }
+    elseif ($_.Key -eq "Escape") { Close-Panel }
 })
 
 # Sağ tık menüsü
 $menu = New-Object System.Windows.Controls.ContextMenu
 $lnk = Join-Path ([Environment]::GetFolderPath("Startup")) "Köşe Yardımcısı.lnk"
 $eskiLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "Abi Jarvis.lnk"
-if ((Test-Path $eskiLnk) -and -not (Test-Path $lnk)) { Rename-Item $eskiLnk $lnk -ErrorAction SilentlyContinue }   # eski isimli kısayolu taşı
+if ((Test-Path $eskiLnk) -and -not (Test-Path $lnk)) { Rename-Item $eskiLnk $lnk -ErrorAction SilentlyContinue }
+
+$miSet = New-Object System.Windows.Controls.MenuItem
+$miSet.Header = "Ayarlar"
+$miSet.Add_Click({ Open-Panel $true })
+[void]$menu.Items.Add($miSet)
 
 $miClear = New-Object System.Windows.Controls.MenuItem
 $miClear.Header = "Sohbeti temizle"
-$miClear.Add_Click({ $script:history.Clear(); Save-History; $Msgs.Children.Clear(); [void](Add-Bubble "bot" "Sayfayı temizledim abi, baştan başlayalım 😎") })
+$miClear.Add_Click({ $script:history.Clear(); Save-History; $Msgs.Children.Clear(); [void](Add-Bubble "bot" "Sayfayı temizledim, baştan başlayalım 😎") })
 [void]$menu.Items.Add($miClear)
 
 $miStart = New-Object System.Windows.Controls.MenuItem
@@ -397,7 +638,7 @@ $miExit = New-Object System.Windows.Controls.MenuItem
 $miExit.Header = "Kapat"
 $miExit.Add_Click({ $win.Close() })
 [void]$menu.Items.Add($miExit)
-$EyesBox.ContextMenu = $menu
+$Badge.ContextMenu = $menu
 
 # --- Zamanlayıcılar ---
 # 1) Göz kırpma
@@ -405,7 +646,7 @@ $blink = New-Object System.Windows.Threading.DispatcherTimer
 $blink.Interval = [TimeSpan]::FromSeconds(3)
 $blink.Add_Tick({
     foreach ($lid in @($LidL, $LidR)) {
-        $a = New-Object System.Windows.Media.Animation.DoubleAnimation -ArgumentList 1.0, 0.08, (New-Object System.Windows.Duration ([TimeSpan]::FromMilliseconds(90)))
+        $a = New-Object System.Windows.Media.Animation.DoubleAnimation -ArgumentList 1.0, 0.1, (New-Object System.Windows.Duration ([TimeSpan]::FromMilliseconds(80)))
         $a.AutoReverse = $true
         $lid.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $a)
     }
@@ -413,24 +654,22 @@ $blink.Add_Tick({
 })
 $blink.Start()
 
-# 2) Gözler fareyi takip etsin + tam ekranda gizlen
+# 2) Gözler fareye baksın + tam ekranda gizlen
 $script:tick = 0
 $follow = New-Object System.Windows.Threading.DispatcherTimer
 $follow.Interval = [TimeSpan]::FromMilliseconds(40)
 $follow.Add_Tick({
     $p = [System.Windows.Forms.Cursor]::Position
-    foreach ($pair in @(@($EyeL, $PupilL), @($EyeR, $PupilR))) {
-        $eye = $pair[0]; $pup = $pair[1]
-        try { $c = $eye.PointToScreen((New-Object System.Windows.Point ($eye.ActualWidth / 2), ($eye.ActualHeight / 2))) } catch { continue }
+    try {
+        $c = $Badge.PointToScreen((New-Object System.Windows.Point 29, 29))
         $dx = $p.X - $c.X; $dy = $p.Y - $c.Y
         $d = [math]::Sqrt($dx * $dx + $dy * $dy); if ($d -lt 1) { $d = 1 }
-        $m = [math]::Min(11, $d / 25)
-        $pup.X = $dx / $d * $m; $pup.Y = $dy / $d * $m
-    }
+        $m = [math]::Min(5, $d / 40)
+        $Look.X = $dx / $d * $m; $Look.Y = $dy / $d * $m
+    } catch {}
     $script:tick++
-    if ($script:tick % 20 -eq 0) {
-        # Video/oyun tam ekransa görünmez ol, tıklamaları da engelleme
-        if (-not $script:chatOpen -and [AbiWin]::TamEkranVar()) {
+    if ($script:tick % 20 -eq 0 -and -not $capTimer.IsEnabled) {
+        if ($script:cfg.tamEkranGizle -and -not $script:panelOpen -and [AbiWin]::TamEkranVar()) {
             if ($win.Opacity -ne 0) { $win.Opacity = 0; $win.IsHitTestVisible = $false }
         } elseif ($win.Opacity -ne 1) {
             $win.Opacity = 1; $win.IsHitTestVisible = $true
@@ -439,25 +678,29 @@ $follow.Add_Tick({
 })
 $follow.Start()
 
-# 3) Beyinden gelen cevabı akıt
+# 3) Belirli aralıkla ekranın en boş yerine git
+$wander = New-Object System.Windows.Threading.DispatcherTimer
+$wander.Interval = [TimeSpan]::FromMinutes([math]::Max(1, [int]$script:cfg.gezinmeDk))
+$wander.Add_Tick({ Start-Wander })
+$wander.Start()
+
+# 4) Beyinden gelen cevabı akıt
 $poll = New-Object System.Windows.Threading.DispatcherTimer
 $poll.Interval = [TimeSpan]::FromMilliseconds(60)
 $poll.Add_Tick({
-    # a) Sunucu cevap vermeye başladı mı?
     if ($script:respTask -and $script:respTask.IsCompleted) {
         $t = $script:respTask; $script:respTask = $null
-        if ($t.IsFaulted -or $t.IsCanceled) { Finish-Reply "Beynime ulaşamadım abi 😅 Ollama açık mı bir bakar mısın?" $false; return }
+        if ($t.IsFaulted -or $t.IsCanceled) { Finish-Reply "Beynime ulaşamadım 😅 Ollama açık mı bir bakar mısın?" $false; return }
         $resp = $t.Result
         if (-not $resp.IsSuccessStatusCode) {
             $err = $resp.Content.ReadAsStringAsync().Result
             if (-not $script:noThink -and $err -match "think") { $script:noThink = $true; Send-ToBrain; return }
-            Finish-Reply "Bir terslik oldu abi: $err" $false; return
+            Finish-Reply "Bir terslik oldu: $err" $false; return
         }
         $stream = $resp.Content.ReadAsStreamAsync().Result
         $script:reader = New-Object System.IO.StreamReader($stream, [Text.Encoding]::UTF8)
         $script:lineTask = $script:reader.ReadLineAsync()
     }
-    # b) Gelen satırları işle
     $guncel = $false
     while ($script:lineTask -and $script:lineTask.IsCompleted) {
         if ($script:lineTask.IsFaulted) { Finish-Reply (Get-CleanReply $script:acc) $true; return }
@@ -467,7 +710,7 @@ $poll.Add_Tick({
         if ($line.Trim()) { try { $obj = $line | ConvertFrom-Json } catch {} }
         if ($obj -and $obj.error) {
             if (-not $script:noThink -and $obj.error -match "think") { $script:noThink = $true; $script:reader.Dispose(); $script:reader = $null; $script:lineTask = $null; Send-ToBrain; return }
-            Finish-Reply "Bir terslik oldu abi: $($obj.error)" $false; return
+            Finish-Reply "Bir terslik oldu: $($obj.error)" $false; return
         }
         if ($obj -and $obj.message -and $obj.message.content) {
             if ($script:acc -eq "") { Stop-Thinking }
@@ -484,7 +727,7 @@ $poll.Add_Tick({
 })
 $poll.Start()
 
-$win.Add_Closed({ Save-History; try { $mtx.ReleaseMutex() } catch {} })
+$win.Add_Closed({ Save-History; Save-Config; try { $mtx.ReleaseMutex() } catch {} })
 
 # --- Çalıştır ---
 $app = New-Object System.Windows.Application
